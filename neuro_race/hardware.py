@@ -5,6 +5,7 @@ import hmac
 import platform
 import sys
 from contextlib import asynccontextmanager
+from math import isfinite
 from pathlib import Path
 from time import monotonic
 
@@ -47,12 +48,22 @@ def read_psd(psd):
     return alpha_power(frequencies, spectra)
 
 
+def read_resistances(report):
+    result = []
+    for channel in range(len(report)):
+        value = report.get_value(channel)
+        result.append((report.get_channel_name(channel), value / 1000 if isfinite(value) and value > 0 else None))
+    return tuple(result)
+
+
 class CapsuleSource:
     def __init__(self):
         self.locator = self.device = self.latest = None
         self.status = self.callback_error = None
         self.started = False
         self.clock = PsdClock()
+        self.contact = None
+        self.serial = None
 
     @classmethod
     @asynccontextmanager
@@ -103,6 +114,12 @@ class CapsuleSource:
             except Exception as error:
                 self.callback_error = error
 
+        def on_resistances(_device, report):
+            try:
+                self.contact = (monotonic(), read_resistances(report))
+            except Exception as error:
+                print(f"Не удалось прочитать сопротивление электродов: {error}", file=sys.stderr, flush=True)
+
         self.locator.set_on_devices_list(on_devices)
         print("Ищем Neiry HeadBand…", flush=True)
         self.locator.request_devices(DeviceType.Band, 10)
@@ -118,6 +135,7 @@ class CapsuleSource:
         self.device = Device(self.locator, serial, self.locator.get_lib())
         self.device.set_on_connection_status_changed(on_connection)
         self.device.set_on_psd(on_psd)
+        self.device.set_on_resistances(on_resistances)
         self.device.connect(bipolarChannels=False)
         await self._wait(lambda: self.status in (self.connected_value, Status.Device_ConnectionState_UnsupportedConnection),
                          30, "Не дождались подключения Neiry HeadBand")
@@ -125,6 +143,7 @@ class CapsuleSource:
             raise ControlError("Устройство не поддерживает запрошенное подключение")
         self.device.start()
         self.started = True
+        self.serial = serial
         print(f"HeadBand подключён: {serial}", flush=True)
 
     def _pump(self):
@@ -170,6 +189,10 @@ class BleCar:
         self.nonce = None
         self.armed = False
 
+    @property
+    def connected(self):
+        return self.client.is_connected
+
     async def verify_firmware(self):
         expected = b"R1:"
         challenge = await self._read_until(lambda data: data.startswith(expected) and len(data) == 19)
@@ -192,12 +215,16 @@ class BleCar:
         return None
 
     async def arm(self):
+        if self.armed and self.connected:
+            return  # same authenticated connection, not a reconnect
         if self.nonce is None:
             raise ControlError("Прошивка машинки не проверена")
         await self._write(arm_command(self.key, self.nonce))
         reply = await self._read_until(lambda data: data in (b"OK R1", b"NO R1"))
-        if reply != b"OK R1":
-            raise ControlError("ESP32 не разрешила движение. Проверьте, что race.key совпадает на Mac и плате.")
+        if reply is None:
+            raise ControlError("ESP32 не подтвердила разрешение движения. Подключите машинку заново.")
+        if reply == b"NO R1":
+            raise ControlError("Ключ отклонён. Проверьте, что race.key совпадает на Mac и плате.")
         self.armed = True
 
     async def send(self, command):

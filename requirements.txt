@@ -1,7 +1,0 @@
-# Python 3.11 or newer
-
-numpy==2.4.6
-scipy==1.17.1
-matplotlib==3.11.2
-mne==1.13.2
-bleak==3.1.0

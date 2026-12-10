@@ -1,4 +1,4 @@
-"""Alpha power from Capsule spectra and a two-threshold drive decision."""
+"""Alpha power from Capsule spectra."""
 
 from dataclasses import dataclass
 from math import isfinite
@@ -30,53 +30,6 @@ def alpha_power(frequencies, spectra):
 
 
 @dataclass(frozen=True)
-class Thresholds:
-    off: float
-    on: float
-
-
-def calibrate(rest, active):
-    """Require the middle ranges to be separated before allowing movement."""
-    rest, active = [[v for v in group if v is not None and isfinite(v) and v > 0]
-                    for group in (rest, active)]
-    if min(len(rest), len(active)) < 4:
-        raise ValueError("Слишком мало пригодных PSD-пакетов. Проверьте контакт и повторите.")
-    low = float(np.quantile(rest, 0.75))
-    high = float(np.quantile(active, 0.25))
-    if high <= 1.10 * low:
-        raise ValueError("Альфа плохо различает команды. Проверьте электроды и повторите калибровку.")
-    gap = high - low
-    return Thresholds(off=low + gap / 3, on=low + 2 * gap / 3)
-
-
-@dataclass(frozen=True)
 class Frame:
     at: float
     power: float | None
-
-
-class AlphaGate:
-    def __init__(self, thresholds, stale):
-        self.thresholds = thresholds
-        self.stale = stale
-        self.last = float("-inf")
-        self.moving = False
-        self.high_count = 0
-
-    def _stop(self):
-        self.moving = False
-        self.high_count = 0
-
-    def update(self, frame, now):
-        if now - self.last >= self.stale:
-            self._stop()
-        if frame is None or frame.at <= self.last or not 0 <= now - frame.at < self.stale:
-            return self.moving
-        self.last = frame.at
-        power = frame.power
-        if power is None or not isfinite(power) or power <= self.thresholds.off:
-            self._stop()
-        elif not self.moving:
-            self.high_count = self.high_count + 1 if power >= self.thresholds.on else 0
-            self.moving = self.high_count >= 2
-        return self.moving
