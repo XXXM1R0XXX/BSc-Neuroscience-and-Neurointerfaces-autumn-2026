@@ -6,6 +6,7 @@ from collections import deque
 from math import isfinite
 from time import monotonic
 
+from .calibration import Calibration
 from .hardware import ControlError
 from .race import Direction, RaceGate, Settings
 
@@ -18,9 +19,11 @@ HISTORY_SECONDS = 30
 
 
 class Runtime:
-    def __init__(self, open_band, open_car, *, clock=monotonic):
+    def __init__(self, open_band, open_car, *, sim_band=None, sim_car=None, clock=monotonic):
         self.clock = clock
         self.openers = {"band": open_band, "car": open_car}
+        self.sim_openers = {"band": sim_band, "car": sim_car}
+        self.simulated = set()
         self.units = {}
         self.opening = {}
         self.labels = {"band": "Не подключён", "car": "Не подключена"}
@@ -39,6 +42,9 @@ class Runtime:
         self.power = None
         self.last_frame = self.last_good = float("-inf")
         self.history = deque(maxlen=750)
+        self.calibration = None
+        self.calibration_note = "Подключите HeadBand или эмулятор, затем начните замер."
+        self.suggestion = None
 
     def _value(self, name):
         pair = self.units.get(name)
@@ -48,28 +54,38 @@ class Runtime:
         self.power = None
         self.last_frame = self.last_good = float("-inf")
         self.history.clear()
+        self.calibration = None
+        self.suggestion = None
+        self.settings = None
+        self.calibration_note = "Начните замер после проверки прилегания датчиков."
 
-    async def connect_band(self, serial):
-        return await self._connect("band", serial.strip() or None)
+    async def connect_band(self, serial, simulate=False):
+        return await self._connect("band", serial.strip() or None, simulate)
 
-    async def connect_car(self, name):
+    async def connect_car(self, name, simulate=False):
         name = name.strip()
-        if not name:
+        if not name and not simulate:
             raise ControlError("Введите точное Bluetooth-имя машинки.")
-        return await self._connect("car", name)
+        return await self._connect("car", name, simulate)
 
-    async def _connect(self, kind, target):
+    async def _connect(self, kind, target, simulate):
         if self.closed or self.owner or kind in self.opening or kind in self.units:
             raise ControlError("Остановите заезд и отключите устройство перед повторным подключением.")
+        opener = (self.sim_openers if simulate else self.openers)[kind]
+        if opener is None:
+            raise ControlError("Этот режим недоступен. Для реального оборудования запустите без --simulate.")
         self.opening[kind] = asyncio.current_task()
         self.labels[kind] = "Подключение…"
         try:
-            manager = self.openers[kind](target)
+            manager = opener(target)
             device = await manager.__aenter__()
             self.units[kind] = device, manager
+            if simulate:
+                self.simulated.add(kind)
             if kind == "band":
                 self._reset_band()
-            self.labels[kind] = f"Подключено: {device.serial if kind == 'band' else target}"
+            self.labels[kind] = ("Эмулятор HeadBand" if kind == "band" else "Эмулятор машинки") if simulate else (
+                f"Подключено: {device.serial if kind == 'band' else target}")
             return self.labels[kind]
         except asyncio.CancelledError:
             self.labels[kind] = "Подключение отменено"
@@ -82,9 +98,11 @@ class Runtime:
 
     async def _drop(self, kind, label):
         pair = self.units.pop(kind, None)
+        self.simulated.discard(kind)
         self.labels[kind] = label
         if kind == "band":
             self._reset_band()
+            self.calibration_note = "Подключите HeadBand или эмулятор, затем начните замер."
         if pair is not None:
             try:
                 await pair[1].__aexit__(None, None, None)
@@ -108,6 +126,34 @@ class Runtime:
             self.settings = Settings(reverse_below, forward_above, speed)
         return "Пороги и скорость применены. Моторы не запущены."
 
+    async def start_calibration(self):
+        async with self.lock:
+            if self.owner is not None:
+                raise ControlError("Остановите заезд перед калибровкой.")
+            band = self._value("band")
+            if band is None:
+                raise ControlError("Подключите HeadBand или его эмулятор.")
+            if self.calibration is not None:
+                raise ControlError("Калибровка уже идёт.")
+            self._require_fresh()
+            durations = {"settle": 0.5, "record": 2.0} if "band" in self.simulated else {}
+            self.calibration = Calibration(self.clock(), **durations)
+            self.suggestion = None
+            self.calibration_note = ""
+        return "Калибровка запущена. Следуйте подсказкам; команд движения не будет."
+
+    async def cancel_calibration(self):
+        async with self.lock:
+            if self.calibration is not None:
+                self.calibration = None
+                self.calibration_note = "Калибровка отменена."
+        return self.calibration_note
+
+    async def suggested_values(self):
+        if self.suggestion is None:
+            raise ControlError("Нет рассчитанных порогов. Сначала завершите калибровку.")
+        return self.suggestion[:2]
+
     async def arm(self, session):
         epoch = self.stop_epoch
         asked_at = self.clock()
@@ -117,6 +163,10 @@ class Runtime:
             car = self._value("car")
             if self._value("band") is None or car is None or not car.connected:
                 raise ControlError("Подключите HeadBand и машинку.")
+            if self.calibration is not None:
+                raise ControlError("Дождитесь завершения калибровки.")
+            if "band" in self.simulated and "car" not in self.simulated:
+                raise ControlError("Синтетический сигнал может управлять только эмулятором машинки.")
             if self.settings is None:
                 raise ControlError("Сначала примените два порога и скорость.")
             self._require_fresh()
@@ -186,6 +236,8 @@ class Runtime:
             frame = None
             if band is not None:
                 try:
+                    if "band" in self.simulated:
+                        band.set_calibration_phase(self.calibration.phase(now) if self.calibration else None)
                     frame = band.poll()
                 except Exception as error:
                     await self._stop("Потерян HeadBand. Движение запрещено.")
@@ -197,6 +249,18 @@ class Runtime:
                 elif now - self.lease_at >= UI_TIMEOUT:
                     await self._stop("Потеряна связь с вкладкой. Движение запрещено.")
             recorded = self._record(frame, now)
+            if self.calibration is not None:
+                if recorded and frame is not None:
+                    self.calibration.record(frame.at, self.power)
+                if self.calibration.phase(now) is None:
+                    try:
+                        self.suggestion = self.calibration.suggest()
+                        lo, hi, open_median, closed_median = self.suggestion
+                        self.calibration_note = (f"Открытые глаза: {open_median:.3g}; закрытые: {closed_median:.3g} мкВ² (медианы). "
+                                                 f"Предложение: назад < {lo:.3g}, вперёд > {hi:.3g} мкВ².")
+                    except ValueError as error:
+                        self.calibration_note = str(error)
+                    self.calibration = None
             if self.owner is None or self.needs_heartbeat or car is None or self.gate is None:
                 return
             if recorded and frame is not None and frame.at > self.arm_at:
@@ -233,6 +297,8 @@ class Runtime:
             "settings": self.settings, "history": [(at - now, value) for at, value in self.history
                                                    if now - at <= HISTORY_SECONDS],
             "preview": self.settings.choose(power) if self.settings else None,
+            "calibration": self.calibration.status(now) if self.calibration else self.calibration_note,
+            "sim_band": "band" in self.simulated,
         }
 
     async def run(self):
