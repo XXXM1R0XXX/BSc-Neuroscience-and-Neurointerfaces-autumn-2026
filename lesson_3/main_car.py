@@ -4,11 +4,15 @@
 #   B,<pct> - backward
 #   S       - stop
 #   T/ping  - connection check
+#   A,<proof> - unlock this BLE session with the team key (race-alpha)
 #
 # Upload this file to ESP32 as main.py together with MX1508.py.
 
 import asyncio
+import binascii
 import bluetooth
+import hashlib
+import os
 import time
 
 import aioble
@@ -22,7 +26,8 @@ _UART_RX_CHAR_UUID = bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
 _UART_TX_CHAR_UUID = bluetooth.UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
 
 BLE_DEVICE_NAME = "neuro_car_red"
-WATCHDOG_TIMEOUT = 10  # seconds without commands before stop
+WATCHDOG_MS = 1500  # time without a movement command before stop
+READ_TIMEOUT_MS = 100  # bound wait so disconnect cannot leave the motors running
 
 # Motor pins: MX1508(IN1, IN2)
 motor_L = MX1508(4, 2)
@@ -43,7 +48,34 @@ tx_characteristic = aioble.Characteristic(
 )
 aioble.register_services(uart_service)
 
-last_command_time = time.time()
+
+def load_arm_key():
+    try:
+        with open("/race.key", "rb") as file:
+            key = binascii.unhexlify(file.read(128).strip())
+            if len(key) == 16:
+                return key
+    except (OSError, ValueError):
+        pass
+    print("Missing/invalid /race.key; motors locked")
+    return None
+
+
+ARM_KEY = load_arm_key()
+
+
+def check_proof(key, nonce, proof):
+    # MicroPython's hashlib has SHA-256 but may not have the hmac module.
+    block = key + bytes(64 - len(key))
+    inner = hashlib.sha256(bytes([x ^ 0x36 for x in block]) + b"neuro-race-v1:" + nonce).digest()
+    digest = hashlib.sha256(bytes([x ^ 0x5C for x in block]) + inner).digest()
+    expected = binascii.hexlify(digest[:8])
+    if len(proof) != len(expected):
+        return False
+    difference = 0
+    for left, right in zip(expected, proof):
+        difference |= left ^ right
+    return difference == 0
 
 
 def pct_to_duty(percent):
@@ -109,49 +141,53 @@ async def send_text(data):
     tx_characteristic.write(data.encode("utf-8"))
 
 
-async def watchdog_loop(connection):
-    while connection.is_connected():
-        if time.time() - last_command_time > WATCHDOG_TIMEOUT:
-            stop()
-        await asyncio.sleep_ms(200)
-
-
 async def handle_connection(connection):
-    global last_command_time
-
     print("New BLE connection:", connection.device)
     stop()
-    last_command_time = time.time()
-    watchdog_task = asyncio.create_task(watchdog_loop(connection))
-
-    while connection.is_connected():
-        try:
-            _conn, data = await rx_characteristic.written()
-        except Exception as exc:
-            print("Receive error:", exc)
-            break
-
-        last_command_time = time.time()
-        msg = data.decode("utf-8").strip()
-        print("Command:", msg)
-
-        cmd, speed_pct = parse_command(msg)
-
-        if cmd == "F":
-            forward_pct(speed_pct if speed_pct is not None else 70)
-            await send_text("ACK\n")
-        elif cmd == "B":
-            backward_pct(speed_pct if speed_pct is not None else 60)
-            await send_text("ACK\n")
-        elif cmd == "S":
-            stop()
-            await send_text("ACK\n")
-        elif cmd == "T" or msg.lower() == "ping":
-            await send_text("OK\n")
-
-    stop()
-    watchdog_task.cancel()
-    print("BLE disconnected")
+    last_move = None
+    armed = False
+    nonce = os.urandom(8)
+    tx_characteristic.write(b"R1:" + binascii.hexlify(nonce) if ARM_KEY is not None else b"LOCKED R1")
+    try:
+        while connection.is_connected():
+            if last_move is not None and time.ticks_diff(time.ticks_ms(), last_move) >= WATCHDOG_MS:
+                stop()
+                last_move = None
+            try:
+                writer, data = await rx_characteristic.written(timeout_ms=READ_TIMEOUT_MS)
+            except asyncio.TimeoutError:
+                continue
+            if writer is not connection or not connection.is_connected():
+                continue
+            try:
+                msg = data.decode("utf-8").strip()
+            except UnicodeError:
+                continue
+            if not armed:
+                if msg == "S":
+                    stop()
+                elif msg.startswith("A,") and ARM_KEY is not None:
+                    armed = check_proof(ARM_KEY, nonce, msg[2:].encode("utf-8"))
+                    tx_characteristic.write(b"OK R1" if armed else b"NO R1")
+                continue
+            cmd, speed_pct = parse_command(msg)
+            if cmd == "F":
+                forward_pct(speed_pct if speed_pct is not None else 70)
+                last_move = time.ticks_ms()
+                await send_text("ACK\n")
+            elif cmd == "B":
+                backward_pct(speed_pct if speed_pct is not None else 60)
+                last_move = time.ticks_ms()
+                await send_text("ACK\n")
+            elif cmd == "S":
+                stop()
+                last_move = None
+                await send_text("ACK\n")
+            elif cmd == "T" or msg.lower() == "ping":
+                await send_text("OK\n")
+    finally:
+        stop()
+        print("BLE disconnected")
 
 
 async def main():
